@@ -120,6 +120,54 @@ data: [DONE]
 
 ---
 
+## 🛠️ Commands Reference
+
+Gunakan perintah berikut (via `npm` atau `bun`) untuk mengoperasikan proxy:
+
+| Perintah | Deskripsi | Lokasi |
+| :--- | :--- | :--- |
+| `npm run serve` | Menjalankan server proxy utama (Port 18766). | VPS / Server |
+| `npm run login` | Menangkap token/session dari Chrome (Port 9222). | PC Lokal |
+| `npm run push` | Mengirim `config.json` lokal ke VPS via HTTP. | PC Lokal |
+| `npm run chat` | CLI interface untuk chatting langsung dengan Kimi. | Mana saja |
+
+### 🔑 Workflow Sync Token (Local to VPS)
+Jika token di VPS expired, Anda tidak perlu login manual di VPS. Cukup lakukan ini:
+1. Jalankan Chrome dengan remote debugging di PC Lokal: `google-chrome --remote-debugging-port=9222`
+2. Login di `kimi.ai` dan kirim satu pesan.
+3. Jalankan `npm run login` di PC Lokal untuk mengambil token baru.
+4. Kirim ke VPS dengan: `VPS_URL=http://vps-anda:18766 API_KEY=rahasia npm run push`
+
+---
+
+## 📡 API Reference
+
+### 1. Chat Completion
+**Endpoint**: `/v1/chat/completions` (POST)
+Identik dengan standar OpenAI. Lihat contoh di atas.
+
+### 2. Status Check
+**Endpoint**: `/status` (GET)
+Mengecek apakah proxy online dan apakah token tersedia.
+
+**Response**:
+```json
+{
+  "status": "online",
+  "engine": "rakitan",
+  "has_token": true
+}
+```
+
+### 3. Remote Config Update
+**Endpoint**: `/v1/update-config` (POST)
+Digunakan secara internal oleh `npm run push`.
+
+- **Authentication**: `Bearer <API_KEY>`
+- **Body**: JSON `config.json`
+
+---
+
 ## 🛠️ Folder Structure
 - `src/providers/kimi/index.ts`: Modul utama pengolahan protokol _Framed Binary_ Kimi.
 - `src/engines/`: Manajemen _transport_ koneksi, baik _direct_ maupun via Cloudflare WARP proxy.

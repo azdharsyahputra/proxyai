@@ -9,8 +9,7 @@ import http from 'node:http';
  */
 
 const VPS_URL = process.env.VPS_URL;
-const NO_HP = "089639876963";
-const SANDI = "azdhar18";
+const API_KEY = process.env.API_KEY || 'sk-kimi-default';
 
 async function push() {
     if (!VPS_URL) {
@@ -20,7 +19,6 @@ async function push() {
 
     try {
         const configData = await fs.readFile('./config.json', 'utf8');
-        const signature = crypto.createHash('sha256').update(NO_HP + SANDI).digest('hex');
 
         console.log(`📤 Mengirim config ke ${VPS_URL}...`);
 
@@ -29,7 +27,7 @@ async function push() {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'X-Signature': signature
+                'Authorization': `Bearer ${API_KEY}`
             }
         }, (res) => {
             if (res.statusCode === 200) {

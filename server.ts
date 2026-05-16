@@ -11,8 +11,7 @@ import * as cloudflare from './src/engines/engine_cloudflare.js';
 const CONFIG_PATH = path.join(process.cwd(), 'config.json');
 const SELECTED_ENGINE = process.env.ENGINE === 'cloudflare' ? cloudflare : rakitan;
 
-// Kredensial Anda (Hashed) - 089639876963azdhar18
-const AUTH_HASH = crypto.createHash('sha256').update('089639876963azdhar18').digest('hex');
+
 
 async function getConfig() {
     try {
@@ -32,11 +31,12 @@ function envelope(jsonStr: string) {
 const server = http.createServer(async (req, res) => {
     // 🛡️ ENDPOINT UPDATE CONFIG (Option B)
     if (req.url === '/v1/update-config' && req.method === 'POST') {
-        const sig = req.headers['x-signature'];
-        if (sig !== AUTH_HASH) {
-            console.error("🚫 [AUTH] Update Config Ditolak! Signature Salah.");
-            res.statusCode = 403;
-            return res.end("Forbidden");
+        const expectedApiKey = process.env.API_KEY || 'sk-kimi-default';
+        const authHeader = req.headers.authorization;
+        if (!authHeader || authHeader !== `Bearer ${expectedApiKey}`) {
+            console.error("🚫 [AUTH] Update Config Ditolak! API Key Salah.");
+            res.statusCode = 401;
+            return res.end("Unauthorized");
         }
 
         let body = '';
