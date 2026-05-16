@@ -62,6 +62,26 @@ Sistem akan otomatis menjalankan:
 
 ---
 
+## 🛠️ Commands Reference
+
+Gunakan perintah berikut (via `npm` atau `bun`) untuk mengoperasikan proxy:
+
+| Perintah | Deskripsi | Lokasi |
+| :--- | :--- | :--- |
+| `npm run serve` | Menjalankan server proxy utama (Port 18766). | Server |
+| `npm run login` | Menangkap token/session dari Chrome (Port 9222). | PC Lokal |
+| `npm run push` | Mengirim `config.json` lokal ke server via HTTP. | PC Lokal |
+| `npm run chat` | CLI interface untuk chatting langsung dengan Kimi. | Mana saja |
+
+### 🔑 Workflow Sync Token (Local to VPS)
+Jika token di server expired, Anda tidak perlu login manual di VPS. Cukup lakukan ini:
+1. Jalankan Chrome dengan remote debugging di PC Lokal: `google-chrome --remote-debugging-port=9222`
+2. Login di `kimi.ai` dan kirim satu pesan.
+3. Jalankan `npm run login` di PC Lokal untuk mengambil token baru.
+4. Kirim ke server dengan: `VPS_URL=http://vps-anda:18766 API_KEY=rahasia npm run push`
+
+---
+
 ## 📡 API Reference
 
 Proxy ini mengemulasi endpoint OpenAI `/v1/chat/completions`.
@@ -82,6 +102,17 @@ curl http://localhost:18766/v1/chat/completions \
   }'
 ```
 > **Catatan**: Parameter `"user"` sangat disarankan untuk dikirim agar fitur *Importance Memory* dan *Locking* bekerja maksimal per individu pengguna.
+
+### 2. Status Check
+**Endpoint**: `/status` (GET)
+Mengecek apakah proxy online dan apakah token tersedia.
+
+### 3. Remote Config Update
+**Endpoint**: `/v1/update-config` (POST)
+Digunakan secara internal oleh `npm run push` untuk memperbarui token dari jarak jauh.
+
+- **Authentication**: `x-signature` (SHA256 dari kredensial Anda)
+- **Body**: JSON berisi konten `config.json` yang baru.
 
 ---
 
