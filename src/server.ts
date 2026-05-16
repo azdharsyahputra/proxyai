@@ -51,6 +51,7 @@ const server = http.createServer(async (req, res) => {
     // 🛡️ ENDPOINT: CHAT COMPLETIONS (OPENAI COMPATIBLE)
     if (req.url === '/v1/chat/completions' && req.method === 'POST') {
         if (!validateApiKey(req)) {
+            console.error(`🚫 [AUTH] Request ditolak! API Key salah atau tidak ada.`);
             res.statusCode = 401;
             res.setHeader('Content-Type', 'application/json');
             return res.end(JSON.stringify({

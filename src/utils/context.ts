@@ -2,7 +2,7 @@ import { countTokens } from './tokenizer.js';
 
 interface Message {
     role: string;
-    content: string;
+    content: any; // Bisa string atau array
 }
 
 /**
@@ -14,27 +14,31 @@ export function sanitizeMessages(messages: Message[]): Message[] {
         if (role === 'system' || role === 'tool' || role === 'function') {
             role = 'user';
         }
-        return { role, content: m.content || "" };
+        
+        // Handle content jika berupa Array (OpenAI SDK style)
+        let content = m.content;
+        if (Array.isArray(content)) {
+            content = content.map(item => item.text || "").join("\n");
+        }
+        
+        return { role, content: content || "" };
     });
 }
 
 /**
- * 🧠 Clean Context Builder (Sniff-Friendly)
- * Hanya mengirim pesan terakhir karena Kimi sudah mengelola history via chat_id.
+ * 🧠 Clean Context Builder
  */
 export function buildContextPrompt(
     messages: Message[], 
     memory: any
 ): string {
-    const lastMsg = messages[messages.length - 1]?.content || "";
+    const sanitized = sanitizeMessages(messages);
+    const lastMsg = sanitized[sanitized.length - 1]?.content || "";
     
-    // Jika tidak ada memori, kirim pesan apa adanya (1:1 Browser)
     if (!memory || Object.keys(memory).length === 0) {
         return lastMsg;
     }
 
-    // Jika ada memori, sisipkan sebagai "Context Hint" yang sangat singkat di awal
-    // Ini membantu Kimi ingat fakta penting tanpa merusak tampilan UI secara ekstrem
     let hints = "[Context: ";
     const hintParts = [];
     for (const [key, value] of Object.entries(memory)) {
@@ -49,6 +53,8 @@ export function buildContextPrompt(
  * 🔍 Importance Extraction
  */
 export function extractFacts(text: string): any {
+    if (typeof text !== 'string') return {}; // Safety check
+
     const facts: any = {};
     const lowerText = text.toLowerCase();
 
