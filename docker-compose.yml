@@ -1,0 +1,22 @@
+services:
+  # Tameng IP: Cloudflare WARP
+  warp:
+    image: caomingjun/warp
+    container_name: kimi-warp-shield
+    restart: always
+
+  # Otak Kimi Proxy
+  kimi-proxy:
+    # SEKARANG SUDAH PAKAI USERNAME YANG BENAR 🎯
+    image: ghcr.io/azdharsyahputra/proxy-ai-byazdhar:latest
+    build: .
+    container_name: kimi-proxy-service
+    ports:
+      - "18766:18766"
+    volumes:
+      - ./config.json:/app/config.json
+    env_file:
+      - .env
+    depends_on:
+      - warp
+    restart: always
