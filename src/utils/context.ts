@@ -7,78 +7,59 @@ interface Message {
 
 /**
  * 🛠️ Role Sanitizer
- * Menyamakan role OpenAI ke format yang dimengerti Kimi (User/Assistant).
  */
 export function sanitizeMessages(messages: Message[]): Message[] {
     return messages.map(m => {
         let role = m.role.toLowerCase();
         if (role === 'system' || role === 'tool' || role === 'function') {
-            role = 'user'; // Map system/tools ke user context jika perlu
+            role = 'user';
         }
         return { role, content: m.content || "" };
     });
 }
 
 /**
- * 🧠 Context Builder (Smart Stacking)
- * Menyusun history dalam format Markdown agar Kimi tetap stabil.
+ * 🧠 Clean Context Builder (Sniff-Friendly)
+ * Hanya mengirim pesan terakhir karena Kimi sudah mengelola history via chat_id.
  */
 export function buildContextPrompt(
     messages: Message[], 
-    memory: any, 
-    maxTokens: number = 5000
+    memory: any
 ): string {
-    const sanitized = sanitizeMessages(messages);
-    const lastMsg = sanitized.pop()?.content || "";
+    const lastMsg = messages[messages.length - 1]?.content || "";
     
-    // 1. Build Memory Block
-    let memoryBlock = "";
-    if (Object.keys(memory).length > 0) {
-        memoryBlock = "# Persistent Context (Importance Memory)\n";
-        for (const [key, value] of Object.entries(memory)) {
-            memoryBlock += `- ${key}: ${value}\n`;
-        }
-        memoryBlock += "\n";
+    // Jika tidak ada memori, kirim pesan apa adanya (1:1 Browser)
+    if (!memory || Object.keys(memory).length === 0) {
+        return lastMsg;
     }
 
-    // 2. Build Recent History (Sliding Window)
-    let historyBlock = "# Previous Conversation History\n\n";
-    let currentTokens = countTokens(memoryBlock + historyBlock + lastMsg);
-    
-    const recentTurns: string[] = [];
-    // Ambil dari belakang sampai limit token atau max 12 turns
-    for (let i = sanitized.length - 1; i >= 0; i--) {
-        const msg = sanitized[i];
-        const turn = `## ${msg.role === 'user' ? 'User' : 'Assistant'}\n${msg.content}\n\n`;
-        const turnTokens = countTokens(turn);
-        
-        if (currentTokens + turnTokens > maxTokens || recentTurns.length >= 12) break;
-        
-        recentTurns.unshift(turn);
-        currentTokens += turnTokens;
+    // Jika ada memori, sisipkan sebagai "Context Hint" yang sangat singkat di awal
+    // Ini membantu Kimi ingat fakta penting tanpa merusak tampilan UI secara ekstrem
+    let hints = "[Context: ";
+    const hintParts = [];
+    for (const [key, value] of Object.entries(memory)) {
+        hintParts.push(`${key}=${value}`);
     }
+    hints += hintParts.join(", ") + "] ";
 
-    // 3. Assemble Final Prompt
-    return `${memoryBlock}${historyBlock}${recentTurns.join("")}# Current User Message\n${lastMsg}`;
+    return `${hints}${lastMsg}`;
 }
 
 /**
- * 🔍 Importance Extraction (Basic)
- * Mencari fakta penting untuk disimpan di Redis.
+ * 🔍 Importance Extraction
  */
 export function extractFacts(text: string): any {
     const facts: any = {};
     const lowerText = text.toLowerCase();
 
-    // Contoh ekstraksi sederhana (bisa diperluas dengan LLM nantinya)
     if (lowerText.includes("pakai bahasa") || lowerText.includes("using language")) {
         const match = text.match(/(?:bahasa|language)\s+([a-zA-Z0-9]+)/i);
-        if (match) facts['programming_language'] = match[1];
+        if (match) facts['lang'] = match[1];
     }
     
     if (lowerText.includes("nama project") || lowerText.includes("project name")) {
         const match = text.match(/(?:project|proyek)\s+([a-zA-Z0-9_-]+)/i);
-        if (match) facts['project_name'] = match[1];
+        if (match) facts['proj'] = match[1];
     }
 
     return facts;
