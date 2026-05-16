@@ -1,11 +1,70 @@
 import crypto from 'node:crypto';
+import https from 'node:https';
+import zlib from 'node:zlib';
 import * as rakitan from '../../engines/engine_rakitan.js';
 import * as cloudflare from '../../engines/engine_cloudflare.js';
-import { getConfig, saveConfig } from '../../utils/config.js';
-import { countTokens } from '../../utils/tokenizer.js';
+import { getConfig } from '../../utils/config.js';
+import * as redis from '../../utils/redis.js';
+import { buildContextPrompt, extractFacts } from '../../utils/context.js';
 
 const SELECTED_ENGINE = process.env.ENGINE === 'cloudflare' ? cloudflare : rakitan;
 
+/**
+ * 🚀 SESSION BOOTSTRAP (Mimicking V1 Initialization)
+ * DO NOT CHANGE ENDPOINT OR CORE LOGIC
+ */
+async function createKimiChat(accessToken: string): Promise<string | null> {
+    const profile = await redis.getBrowserProfile();
+    const cookies = await redis.getCookies();
+    
+    return new Promise((resolve) => {
+        const req = https.request('https://www.kimi.com/api/chat', {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+                'User-Agent': profile.ua,
+                'Cookie': cookies,
+                'Accept': 'application/json, text/plain, */*',
+                'Accept-Language': profile.language,
+                'X-Language': profile.x_language,
+                'Sec-Ch-Ua': profile.ch_ua,
+                'Sec-Ch-Ua-Mobile': profile.ch_mobile,
+                'Sec-Ch-Ua-Platform': profile.ch_platform,
+                'X-Msh-Device-Id': profile.deviceId,
+                'X-Msh-Platform': profile.platform,
+                'X-Msh-Version': profile.version,
+                'R-Timezone': 'Asia/Jakarta',
+                'Priority': 'u=1, i',
+                'Origin': 'https://www.kimi.com',
+                'Referer': 'https://www.kimi.com/',
+                'Sec-Fetch-Dest': 'empty',
+                'Sec-Fetch-Mode': 'cors',
+                'Sec-Fetch-Site': 'same-origin'
+            }
+        }, (res) => {
+            redis.updateCookies(res.headers['set-cookie'] as string[]);
+            let body = '';
+            res.on('data', d => body += d);
+            res.on('end', () => {
+                try {
+                    const data = JSON.parse(body);
+                    resolve(data.id || null);
+                } catch { resolve(null); }
+            });
+        });
+        req.on('error', (e) => {
+            console.error("🔴 [KIMI] Create Chat Error:", e.message);
+            resolve(null);
+        });
+        req.write(JSON.stringify({ name: "New Chat", is_pro: false }));
+        req.end();
+    });
+}
+
+/**
+ * 🧠 UTILS
+ */
 function envelope(jsonStr: string) {
     const body = Buffer.from(jsonStr);
     const header = Buffer.alloc(5);
@@ -16,210 +75,215 @@ function envelope(jsonStr: string) {
 
 function extractContent(event: any): string | null {
     if (!event) return null;
-    
-    // Normalize Kimi specific shapes
     if (event.op === 'add' || event.op === 'append' || event.op === 'replace' || event.op === 'set') {
         if (event.block?.text?.content !== undefined) return event.block.text.content;
         if (event.value?.text?.content !== undefined) return event.value.text.content;
         if (event.text?.content !== undefined) return event.text.content;
         if (typeof event.content === 'string') return event.content;
-        
-        console.log("⚠️ [DEBUG] Unknown Kimi event shape:", JSON.stringify(event));
     }
     return null;
 }
 
-/**
- * OpenAI‑compatible error helper
- */
-function openAiError(res: any, status: number, message: string, type = "invalid_request_error", code?: string) {
+function openAiError(res: any, status: number, message: string, type = "invalid_request_error") {
     res.statusCode = status;
     res.setHeader('Content-Type', 'application/json');
-    const err: any = { error: { message, type } };
-    if (code) err.error.code = code;
-    res.end(JSON.stringify(err));
+    res.end(JSON.stringify({ error: { message, type } }));
 }
 
+/**
+ * 🏰 THE FORTRESS ENGINE (Main Orchestrator)
+ */
 export async function handleKimiChatCompletion(req: any, res: any, userReq: any) {
+    const userId = userReq.user || 'default_user';
+    console.log(`🏰 [FORTRESS] Request for ${userId}`);
+
+    let retryCount = 0;
+    const maxRetries = 1;
+
+    while (retryCount <= maxRetries) {
+        const result = await performKimiInference(req, res, userReq, userId, retryCount);
+        if (result === 'SUCCESS' || result === 'ERROR_SENT') return;
+        retryCount++;
+    }
+}
+
+/**
+ * 🔮 CHAT INFERENCE (V2 PROTOCOL)
+ */
+async function performKimiInference(req: any, res: any, userReq: any, userId: string, attempt: number): Promise<'SUCCESS' | 'RETRY' | 'ERROR_SENT'> {
     const config = await getConfig();
     if (!config?.access_token) {
-        return openAiError(res, 401, "Proxy is not logged into Kimi (No Token)", "authentication_error", "invalid_api_key");
+        openAiError(res, 401, "Proxy not logged in.");
+        return 'ERROR_SENT';
     }
 
-    // ------- model handling ---------------------------------------------------
-    const reqModel = userReq.model || "kimi-k2.6-instant";
-    const ALLOWED_MODELS = ["kimi-k2.6-instant", "kimi-k2.6-pro"];
-    if (!ALLOWED_MODELS.includes(reqModel)) {
-        return openAiError(
-            res,
-            404,
-            `Model '${reqModel}' is not supported by Kimi Proxy. Allowed models: ${ALLOWED_MODELS.join(', ')}`,
-            "invalid_request_error",
-            "model_not_found"
-        );
+    if (await redis.isCircuitOpen('kimi')) {
+        openAiError(res, 503, "Kimi service cooldown.");
+        return 'ERROR_SENT';
     }
 
-    // Map to Kimi scenario based on model name
-    let targetScenario = "SCENARIO_K2D5"; // default instant
-    if (reqModel.toLowerCase().includes('pro')) {
-        targetScenario = "SCENARIO_K2_PRO";
+    const locked = await redis.acquireLock(userId, 15000);
+    if (!locked) {
+        openAiError(res, 429, "Too many parallel requests.");
+        return 'ERROR_SENT';
     }
 
-    const userMsg = userReq.messages?.[userReq.messages.length - 1]?.content || "";
+    try {
+        let session = await redis.getSession(userId);
+        const reqCount = await redis.incrementRequestCount(userId);
+        
+        const now = Date.now();
+        const isExpired = session && (now - session.lastUsedAt > 600000);
+        const needsRotation = !session || reqCount > 15 || isExpired;
 
-    // parent_id handling
-    let pId = config.parent_id;
-    if (!pId || pId === "1" || pId.length < 10) pId = "";
-
-    const isStream = userReq.stream !== false;
-    const responseId = `chatcmpl-${crypto.randomBytes(4).toString('hex')}`;
-    const createdTime = Math.floor(Date.now() / 1000);
-
-    // ---------- token usage (prompt) ---------------------------------------
-    const promptTokens = Array.isArray(userReq.messages)
-        ? userReq.messages.reduce((sum: number, m: any) => sum + countTokens(m.content || ""), 0)
-        : 0;
-
-    const kimiPayload = envelope(JSON.stringify({
-        chat_id: config.chat_id,
-        scenario: targetScenario,
-        tools: [{ type: "TOOL_TYPE_SEARCH", search: {} }],
-        message: {
-            parent_id: pId,
-            role: "user",
-            blocks: [{ message_id: "", text: { content: userMsg } }],
-            scenario: targetScenario
-        },
-        options: { thinking: false }
-    }));
-
-    const kimiReq = SELECTED_ENGINE.getKimiRequest({
-        url: 'https://www.kimi.com/apiv2/kimi.gateway.chat.v1.ChatService/Chat',
-        headers: {
-            'Authorization': `Bearer ${config.access_token}`,
-            'Content-Type': 'application/connect+json',
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-            'Connect-Protocol-Version': '1',
-            'Origin': 'https://www.kimi.com',
-            'Referer': 'https://www.kimi.com/'
-        },
-        callback: (kimiRes: any) => {
-            if (isStream) {
-                res.setHeader('Content-Type', 'text/event-stream');
-            }
-            let streamBuffer = Buffer.alloc(0);
-            let lastMsgId = '';
-            let fullContent = '';
-            let isFirstChunk = true;
-
-            kimiRes.on('data', (chunk: Buffer) => {
-                streamBuffer = Buffer.concat([streamBuffer, chunk]);
-
-                while (streamBuffer.length >= 5) {
-                    const flag = streamBuffer.readUInt8(0);
-                    const len = streamBuffer.readUInt32BE(1);
-                    if (streamBuffer.length < 5 + len) break;
-                    const frame = streamBuffer.slice(5, 5 + len);
-                    streamBuffer = streamBuffer.slice(5 + len);
-
-                    const frameStr = frame.toString();
-
-                    // Debug log as requested by user
-                    console.log("FLAG =", flag);
-                    console.log("RAW =", frameStr.length > 200 ? frameStr.substring(0, 200) + '...' : frameStr);
-
-                    // Try to parse JSON on ALL flags if it contains '{'
-                    try {
-                        if (frameStr.includes('{')) {
-                            const event = JSON.parse(frameStr);
-                            const extracted = extractContent(event);
-                            
-                            if (extracted !== null) {
-                                fullContent += extracted;
-                                
-                                if (isStream) {
-                                    if (isFirstChunk) {
-                                        // Emit initial assistant role chunk without content
-                                        const initObj = {
-                                            id: responseId,
-                                            object: "chat.completion.chunk",
-                                            created: createdTime,
-                                            model: reqModel,
-                                            choices: [{ delta: { role: "assistant" }, index: 0, finish_reason: null }]
-                                        };
-                                        res.write(`data: ${JSON.stringify(initObj)}\n\n`);
-                                        isFirstChunk = false;
-                                    }
-
-                                    const chunkObj = {
-                                        id: responseId,
-                                        object: "chat.completion.chunk",
-                                        created: createdTime,
-                                        model: reqModel,
-                                        choices: [{ delta: { content: extracted }, index: 0, finish_reason: null }]
-                                    };
-                                    res.write(`data: ${JSON.stringify(chunkObj)}\n\n`);
-                                }
-                            }
-                            if (event.block?.id) lastMsgId = event.block.id;
-                        }
-                    } catch (e) { 
-                        if (flag === 0) {
-                            console.error("❌ [DEBUG] Failed to parse flag 0 frame JSON:", e);
-                            console.error("Frame string:", frameStr);
-                        }
-                    }
-
-                    if (flag === 2) {
-                        if (frameStr.includes("parent_id")) config.parent_id = "";
-                    }
-                }
-            });
-
-            kimiRes.on('end', async () => {
-                if (lastMsgId) {
-                    config.parent_id = lastMsgId;
-                    await saveConfig(config);
-                }
-
-                // ---------- token usage (completion) -----------------------
-                const completionTokens = countTokens(fullContent);
-                const totalTokens = promptTokens + completionTokens;
-
-                if (isStream) {
-                    // Send final finish_reason chunk
-                    const stopObj = {
-                        id: responseId,
-                        object: "chat.completion.chunk",
-                        created: createdTime,
-                        model: reqModel,
-                        choices: [{ delta: {}, index: 0, finish_reason: "stop" }]
-                    };
-                    res.write(`data: ${JSON.stringify(stopObj)}\n\n`);
-                    res.write('data: [DONE]\n\n');
-                    res.end();
-                } else {
-                    res.setHeader('Content-Type', 'application/json');
-                    res.end(JSON.stringify({
-                        id: responseId,
-                        object: "chat.completion",
-                        created: createdTime,
-                        model: reqModel,
-                        choices: [{
-                            index: 0,
-                            message: { role: "assistant", content: fullContent },
-                            finish_reason: "stop"
-                        }],
-                        usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens }
-                    }));
-                }
-            });
+        if (needsRotation) {
+            const newId = await createKimiChat(config.access_token);
+            if (!newId) throw new Error("Bootstrap failed");
+            session = { chatId: newId, lastUsedAt: now };
+            await redis.setSession(userId, session);
+            await redis.resetSessionCount(userId);
         }
-    });
 
-    kimiReq.on('error', () => {
-        return openAiError(res, 502, "Bad Gateway to Kimi API", "api_error");
-    });
-    kimiReq.write(kimiPayload);
-    kimiReq.end();
+        // Facts extraction (background)
+        const currentMsg = userReq.messages?.[userReq.messages.length - 1]?.content || "";
+        const facts = extractFacts(currentMsg);
+        if (Object.keys(facts).length > 0) await redis.updateImportanceMemory(userId, facts);
+
+        const memory = await redis.getImportanceMemory(userId);
+        const finalPrompt = buildContextPrompt(userReq.messages, memory);
+        const profile = await redis.getBrowserProfile();
+        const cookies = await redis.getCookies();
+
+        const isStream = userReq.stream !== false;
+        const responseId = `chatcmpl-${redis.generateTraceId(8)}`;
+        
+        const kimiPayload = envelope(JSON.stringify({
+            chat_id: session.chatId,
+            scenario: userReq.model?.includes('pro') ? "SCENARIO_K2_PRO" : "SCENARIO_K2D5",
+            tools: [],
+            message: {
+                parent_id: "", 
+                role: "user",
+                blocks: [{ message_id: "", text: { content: finalPrompt } }],
+                scenario: "SCENARIO_K2D5"
+            },
+            options: { thinking: !!userReq.model?.includes('thinking') }
+        }));
+
+        return new Promise((resolve) => {
+            const kimiReq = SELECTED_ENGINE.getKimiRequest({
+                url: 'https://www.kimi.com/apiv2/kimi.gateway.chat.v1.ChatService/Chat',
+                headers: {
+                    'Accept': '*/*',
+                    'Accept-Encoding': 'gzip, deflate, br, zstd',
+                    'Accept-Language': profile.language,
+                    'Authorization': `Bearer ${config.access_token}`,
+                    'Connect-Protocol-Version': '1',
+                    'Content-Type': 'application/connect+json',
+                    'Cookie': cookies,
+                    'Origin': 'https://www.kimi.com',
+                    'Priority': 'u=1, i',
+                    'R-Timezone': 'Asia/Jakarta',
+                    'Referer': `https://www.kimi.com/chat/${session.chatId}?chat_enter_method=history`,
+                    'Sec-Ch-Ua': profile.ch_ua,
+                    'Sec-Ch-Ua-Mobile': profile.ch_mobile,
+                    'Sec-Ch-Ua-Platform': profile.ch_platform,
+                    'Sec-Fetch-Dest': 'empty',
+                    'Sec-Fetch-Mode': 'cors',
+                    'Sec-Fetch-Site': 'same-origin',
+                    'User-Agent': profile.ua,
+                    'X-Language': profile.x_language,
+                    'X-Msh-Device-Id': profile.deviceId,
+                    'X-Msh-Platform': profile.platform,
+                    'X-Msh-Session-Id': profile.mshSessionId,
+                    'X-Msh-Version': profile.version,
+                    'X-Traffic-Id': profile.trafficId,
+                    'X-Request-Id': redis.generateTraceId(20) // Trace-style ID
+                },
+                callback: (kimiRes: any) => {
+                    redis.updateCookies(kimiRes.headers['set-cookie'] as string[]);
+                    const encoding = (kimiRes.headers['content-encoding'] || '').toLowerCase();
+                    
+                    if (kimiRes.statusCode !== 200) {
+                        redis.reportFailure('kimi');
+                        redis.safeReleaseLock(userId);
+                        if (attempt < 1) return resolve('RETRY');
+                        openAiError(res, 502, "Kimi Upstream Error");
+                        return resolve('ERROR_SENT');
+                    }
+
+                    if (isStream) res.setHeader('Content-Type', 'text/event-stream');
+                    let fullContent = '';
+                    let isFirstChunk = true;
+                    let streamBuffer = Buffer.alloc(0);
+
+                    let decompressor: any;
+                    if (encoding === 'gzip') decompressor = zlib.createGunzip();
+                    else if (encoding === 'deflate') decompressor = zlib.createInflate();
+                    else if (encoding === 'br') decompressor = zlib.createBrotliDecompress();
+                    
+                    const onData = (chunk: Buffer) => {
+                        streamBuffer = Buffer.concat([streamBuffer, chunk]);
+                        while (streamBuffer.length >= 5) {
+                            const len = streamBuffer.readUInt32BE(1);
+                            if (streamBuffer.length < 5 + len) break;
+                            const frame = streamBuffer.slice(5, 5 + len);
+                            streamBuffer = streamBuffer.slice(5 + len);
+                            try {
+                                const event = JSON.parse(frame.toString());
+                                const extracted = extractContent(event);
+                                if (extracted !== null) {
+                                    fullContent += extracted;
+                                    if (isStream) {
+                                        if (isFirstChunk) {
+                                            res.write(`data: ${JSON.stringify({ id: responseId, object: "chat.completion.chunk", model: userReq.model, choices: [{ delta: { role: "assistant" }, index: 0 }] })}\n\n`);
+                                            isFirstChunk = false;
+                                        }
+                                        res.write(`data: ${JSON.stringify({ id: responseId, object: "chat.completion.chunk", model: userReq.model, choices: [{ delta: { content: extracted }, index: 0 }] })}\n\n`);
+                                    }
+                                }
+                            } catch (e) {}
+                        }
+                    };
+
+                    const onEnd = async () => {
+                        await redis.setSession(userId, { ...session, lastUsedAt: Date.now() });
+                        if (isStream) {
+                            res.write(`data: ${JSON.stringify({ id: responseId, object: "chat.completion.chunk", choices: [{ delta: {}, index: 0, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+                            res.end();
+                        } else {
+                            res.setHeader('Content-Type', 'application/json');
+                            res.end(JSON.stringify({ id: responseId, object: "chat.completion", created: Math.floor(now/1000), model: userReq.model, choices: [{ message: { role: "assistant", content: fullContent }, finish_reason: "stop", index: 0 }] }));
+                        }
+                        await redis.safeReleaseLock(userId);
+                        resolve('SUCCESS');
+                    };
+
+                    if (decompressor) {
+                        kimiRes.pipe(decompressor);
+                        decompressor.on('data', onData);
+                        decompressor.on('end', onEnd);
+                        decompressor.on('error', () => { redis.safeReleaseLock(userId); resolve('RETRY'); });
+                    } else {
+                        kimiRes.on('data', onData);
+                        kimiRes.on('end', onEnd);
+                    }
+                    kimiRes.on('close', () => redis.safeReleaseLock(userId));
+                }
+            });
+
+            kimiReq.on('error', () => {
+                redis.safeReleaseLock(userId);
+                resolve(attempt < 1 ? 'RETRY' : 'ERROR_SENT');
+            });
+            kimiReq.write(kimiPayload);
+            kimiReq.end();
+        });
+
+    } catch (e: any) {
+        console.error("🔴 [KIMI] Critical Error:", e.message);
+        await redis.safeReleaseLock(userId);
+        if (!res.writableEnded) openAiError(res, 500, "Internal Proxy Error");
+        return 'ERROR_SENT';
+    }
 }

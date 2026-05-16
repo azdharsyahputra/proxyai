@@ -5,10 +5,15 @@ services:
     container_name: kimi-warp-shield
     restart: always
 
+  # Redis: Session & Memory Store
+  redis:
+    image: redis:alpine
+    container_name: kimi-redis
+    restart: always
+    command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru
+
   # Otak Kimi Proxy
   kimi-proxy:
-    # SEKARANG SUDAH PAKAI USERNAME YANG BENAR 🎯
-    image: ghcr.io/azdharsyahputra/proxy-ai-byazdhar:latest
     build: .
     container_name: kimi-proxy-service
     ports:
@@ -17,6 +22,9 @@ services:
       - ./config.json:/app/config.json
     env_file:
       - .env
+    environment:
+      - REDIS_URL=redis://redis:6379
     depends_on:
       - warp
+      - redis
     restart: always

@@ -66,7 +66,7 @@ const server = http.createServer(async (req, res) => {
                 
                 // Di masa depan, kita bisa tambahkan routing provider di sini
                 // Contoh: if (userReq.model.includes('qwen')) return handleQwen(req, res, userReq);
-                
+                console.log(`📥 [REQUEST] ${userReq.model} - ${userReq.user || 'anon'}`);
                 // Saat ini semua dilempar ke Kimi
                 return handleKimiChatCompletion(req, res, userReq);
             } catch (e) {
