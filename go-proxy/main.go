@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,16 +16,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/chromedp/cdproto/network"
-	"github.com/chromedp/chromedp"
 	"github.com/gorilla/websocket"
 )
 
+// ==================== CONFIG ====================
+
 type Config struct {
-	UpstreamURL string `json:"upstream_url"`
-	Origin      string `json:"origin"`
-	UserAgent   string `json:"user_agent"`
-	Cookies     string `json:"cookies"`
+	UpstreamURL  string `json:"upstream_url"`
+	Origin       string `json:"origin"`
+	UserAgent    string `json:"user_agent"`
+	Cookies      string `json:"cookies"`
+	TelegramBot  string `json:"telegram_bot,omitempty"`
+	TelegramChat string `json:"telegram_chat,omitempty"`
 }
 
 func getCookieValue(cookieStr, key string) string {
@@ -43,6 +44,8 @@ func getCookieValue(cookieStr, key string) string {
 type JWTPayload struct {
 	Sub             interface{} `json:"sub"`
 	DeviceSignature string      `json:"device_signature"`
+	Exp             int64       `json:"exp"`
+	Iat             int64       `json:"iat"`
 }
 
 func decodeJWT(token string) *JWTPayload {
@@ -73,9 +76,13 @@ func decodeJWT(token string) *JWTPayload {
 }
 
 var (
-	configMutex  sync.RWMutex
-	configPath   string
-	cachedConfig *Config
+	configMutex     sync.RWMutex
+	configPath      string
+	cachedConfig    *Config
+	lastTokenUpdate time.Time      // Waktu terakhir token diupdate
+	tokenAlertSent  bool           // Apakah alert sudah dikirim untuk token ini
+	activeUpstream  *websocket.Conn // Koneksi upstream aktif (untuk reconnect)
+	upstreamMutex   sync.Mutex
 )
 
 func init() {
@@ -138,6 +145,108 @@ func saveConfig(cfg *Config) error {
 	cachedConfig = cfg
 	return nil
 }
+
+// ==================== TELEGRAM ALERTING ====================
+
+func sendTelegramAlert(message string) {
+	cfg := getCachedConfig()
+	if cfg == nil || cfg.TelegramBot == "" || cfg.TelegramChat == "" {
+		return
+	}
+
+	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", cfg.TelegramBot)
+
+	payload := map[string]string{
+		"chat_id":    cfg.TelegramChat,
+		"text":       "🤖 Ajaib Proxy Alert\n\n" + message,
+		"parse_mode": "Markdown",
+	}
+
+	payloadBytes, _ := json.Marshal(payload)
+
+	resp, err := http.Post(apiURL, "application/json", strings.NewReader(string(payloadBytes)))
+	if err != nil {
+		log.Printf("⚠️ [TELEGRAM] Gagal mengirim alert: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == 200 {
+		log.Printf("📨 [TELEGRAM] Alert terkirim: %s", message)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		log.Printf("⚠️ [TELEGRAM] Gagal (status %d): %s", resp.StatusCode, string(body))
+	}
+}
+
+// ==================== TOKEN MONITORING ====================
+
+func getTokenExpiry() (expiresAt time.Time, timeLeft time.Duration, isExpired bool) {
+	cfg := getCachedConfig()
+	if cfg == nil {
+		return time.Time{}, 0, true
+	}
+
+	accessToken := getCookieValue(cfg.Cookies, "trade_access_token")
+	if accessToken == "" {
+		return time.Time{}, 0, true
+	}
+
+	jwt := decodeJWT(accessToken)
+	if jwt == nil {
+		return time.Time{}, 0, true
+	}
+
+	expiresAt = time.Unix(jwt.Exp, 0)
+	timeLeft = time.Until(expiresAt)
+	isExpired = timeLeft <= 0
+
+	return expiresAt, timeLeft, isExpired
+}
+
+func startTokenMonitor() {
+	log.Println("👁️ [MONITOR] Memulai monitoring token expiry...")
+	ticker := time.NewTicker(30 * time.Second)
+	go func() {
+		for range ticker.C {
+			checkTokenHealth()
+		}
+	}()
+}
+
+func checkTokenHealth() {
+	expiresAt, timeLeft, isExpired := getTokenExpiry()
+
+	if isExpired {
+		if !tokenAlertSent {
+			tokenAlertSent = true
+			msg := fmt.Sprintf("⚠️ *Token EXPIRED!*\nExpired at: `%s`\nPush token baru dari browser Anda segera!", expiresAt.Format("15:04:05 WIB"))
+			log.Printf("🔴 [MONITOR] %s", msg)
+			sendTelegramAlert(msg)
+		}
+		return
+	}
+
+	// Reset alert flag jika token masih valid
+	if timeLeft > 5*time.Minute {
+		tokenAlertSent = false
+	}
+
+	// Alert jika token akan expire dalam 5 menit
+	if timeLeft <= 5*time.Minute && timeLeft > 0 && !tokenAlertSent {
+		tokenAlertSent = true
+		msg := fmt.Sprintf("⏰ *Token akan expire dalam %.0f menit!*\nExpire at: `%s`\nPastikan Tampermonkey aktif di browser Anda.", timeLeft.Minutes(), expiresAt.Format("15:04:05 WIB"))
+		log.Printf("🟡 [MONITOR] %s", msg)
+		sendTelegramAlert(msg)
+	}
+
+	// Log status setiap check
+	if int(timeLeft.Seconds())%300 < 30 { // Log setiap ~5 menit
+		log.Printf("👁️ [MONITOR] Token OK - Expires in: %.1f min (at %s)", timeLeft.Minutes(), expiresAt.Format("15:04:05"))
+	}
+}
+
+// ==================== WEBSOCKET PROXY ====================
 
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  8192,
@@ -209,6 +318,15 @@ func handleWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 		clientConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "Invalid access token"))
 		return
 	}
+
+	// Cek apakah token sudah expired
+	_, timeLeft, isExpired := getTokenExpiry()
+	if isExpired {
+		log.Println("🔴 [UPSTREAM] Token sudah expired! Menunggu push token baru dari browser...")
+		clientConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "Token expired - push new token"))
+		return
+	}
+	log.Printf("🔑 [UPSTREAM] Token valid - expires in %.1f min", timeLeft.Minutes())
 
 	// GET ke https://ht2.ajaib.co.id/api/v1/stock-regular/account menggunakan curl untuk melewati proteksi Cloudflare WAF
 	log.Println("🌐 [UPSTREAM] Langkah 1: GET ke https://ht2.ajaib.co.id/api/v1/stock-regular/account menggunakan curl...")
@@ -347,6 +465,11 @@ func handleWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer upstreamConn.Close()
 
+	// Track active upstream connection
+	upstreamMutex.Lock()
+	activeUpstream = upstreamConn
+	upstreamMutex.Unlock()
+
 	log.Println("🟢 [PROXY] Terhubung ke Ajaib. Memulai relai pesan...")
 
 	errChan := make(chan error, 2)
@@ -394,7 +517,14 @@ func handleWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 	// Tunggu sampai salah satu sisi error/closed
 	err = <-errChan
 	log.Printf("🔌 [PROXY] Koneksi ditutup: %v", err)
+
+	// Clear active upstream
+	upstreamMutex.Lock()
+	activeUpstream = nil
+	upstreamMutex.Unlock()
 }
+
+// ==================== HTTP ENDPOINTS ====================
 
 func handleStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -409,7 +539,76 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(status)
 }
 
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	cfg := getCachedConfig()
+
+	health := map[string]interface{}{
+		"status":  "online",
+		"engine":  "golang-proxy-v2",
+		"version": "2.0.0",
+	}
+
+	if cfg != nil && cfg.Cookies != "" {
+		accessToken := getCookieValue(cfg.Cookies, "trade_access_token")
+		refreshToken := getCookieValue(cfg.Cookies, "trade_refresh_token")
+
+		health["has_access_token"] = accessToken != ""
+		health["has_refresh_token"] = refreshToken != ""
+
+		if accessToken != "" {
+			jwt := decodeJWT(accessToken)
+			if jwt != nil {
+				expiresAt := time.Unix(jwt.Exp, 0)
+				timeLeft := time.Until(expiresAt)
+
+				health["token_expires_at"] = expiresAt.Format(time.RFC3339)
+				health["token_expires_in_seconds"] = int(timeLeft.Seconds())
+				health["token_expires_in_human"] = fmt.Sprintf("%.1f minutes", timeLeft.Minutes())
+				health["token_is_expired"] = timeLeft <= 0
+				health["device_signature"] = jwt.DeviceSignature
+
+				if timeLeft <= 0 {
+					health["token_status"] = "EXPIRED"
+				} else if timeLeft <= 5*time.Minute {
+					health["token_status"] = "WARNING"
+				} else {
+					health["token_status"] = "HEALTHY"
+				}
+			}
+		}
+
+		if !lastTokenUpdate.IsZero() {
+			health["last_token_push"] = lastTokenUpdate.Format(time.RFC3339)
+			health["last_token_push_ago"] = fmt.Sprintf("%.1f minutes", time.Since(lastTokenUpdate).Minutes())
+		}
+	} else {
+		health["token_status"] = "NO_TOKEN"
+		health["has_access_token"] = false
+		health["has_refresh_token"] = false
+	}
+
+	// Telegram configured?
+	if cfg != nil {
+		health["telegram_configured"] = cfg.TelegramBot != "" && cfg.TelegramChat != ""
+	}
+
+	json.NewEncoder(w).Encode(health)
+}
+
 func handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	// CORS headers untuk Tampermonkey
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
@@ -434,6 +633,8 @@ func handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		current = &Config{}
 	}
 
+	oldAccessToken := getCookieValue(current.Cookies, "trade_access_token")
+
 	if newConfig.UpstreamURL != "" {
 		current.UpstreamURL = newConfig.UpstreamURL
 	}
@@ -446,6 +647,12 @@ func handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if newConfig.Cookies != "" {
 		current.Cookies = newConfig.Cookies
 	}
+	if newConfig.TelegramBot != "" {
+		current.TelegramBot = newConfig.TelegramBot
+	}
+	if newConfig.TelegramChat != "" {
+		current.TelegramChat = newConfig.TelegramChat
+	}
 
 	if err := saveConfig(current); err != nil {
 		log.Printf("🔴 [CONFIG] Gagal menyimpan update config: %v", err)
@@ -453,10 +660,73 @@ func handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check if token actually changed
+	newAccessToken := getCookieValue(current.Cookies, "trade_access_token")
+	if newAccessToken != oldAccessToken && newAccessToken != "" {
+		lastTokenUpdate = time.Now()
+		tokenAlertSent = false // Reset alert flag
+		log.Printf("🔄 [CONFIG] Token baru diterima! (push dari %s)", r.RemoteAddr)
+
+		// Decode dan log info token baru
+		jwt := decodeJWT(newAccessToken)
+		if jwt != nil {
+			expiresAt := time.Unix(jwt.Exp, 0)
+			timeLeft := time.Until(expiresAt)
+			log.Printf("🔑 [CONFIG] Token baru expires at: %s (dalam %.1f menit)", expiresAt.Format("15:04:05"), timeLeft.Minutes())
+		}
+	}
+
 	log.Println("🚀 [CONFIG] Config berhasil diupdate via HTTP Endpoint!")
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("Update Success"))
+
+	response := map[string]interface{}{
+		"status":  "success",
+		"message": "Config updated",
+		"token_changed": newAccessToken != oldAccessToken,
+	}
+	json.NewEncoder(w).Encode(response)
 }
+
+func handleForceRefresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	log.Println("🔄 [FORCE-REFRESH] Menerima request force refresh config...")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Printf("🔴 [FORCE-REFRESH] Gagal reload config: %v", err)
+		http.Error(w, "Failed to reload config", http.StatusInternalServerError)
+		return
+	}
+
+	accessToken := getCookieValue(cfg.Cookies, "trade_access_token")
+	response := map[string]interface{}{
+		"status":    "success",
+		"message":   "Config reloaded from disk",
+		"has_token": accessToken != "",
+	}
+
+	if accessToken != "" {
+		jwt := decodeJWT(accessToken)
+		if jwt != nil {
+			expiresAt := time.Unix(jwt.Exp, 0)
+			timeLeft := time.Until(expiresAt)
+			response["token_expires_in"] = fmt.Sprintf("%.1f minutes", timeLeft.Minutes())
+			response["token_is_expired"] = timeLeft <= 0
+		}
+	}
+
+	json.NewEncoder(w).Encode(response)
+}
+
+// ==================== MAIN ====================
 
 func main() {
 	// Load config di awal start
@@ -470,105 +740,48 @@ func main() {
 		})
 	}
 
+	// Inisialisasi lastTokenUpdate dari config yang ada
+	cfg := getCachedConfig()
+	if cfg != nil {
+		accessToken := getCookieValue(cfg.Cookies, "trade_access_token")
+		if accessToken != "" {
+			lastTokenUpdate = time.Now()
+			jwt := decodeJWT(accessToken)
+			if jwt != nil {
+				expiresAt := time.Unix(jwt.Exp, 0)
+				timeLeft := time.Until(expiresAt)
+				log.Printf("🔑 [STARTUP] Token ditemukan - expires in: %.1f min", timeLeft.Minutes())
+			}
+		}
+	}
+
 	http.HandleFunc("/ws", handleWebSocketProxy)
 	http.HandleFunc("/status", handleStatus)
+	http.HandleFunc("/v1/health", handleHealth)
 	http.HandleFunc("/v1/update-config", handleUpdateConfig)
+	http.HandleFunc("/v1/force-refresh", handleForceRefresh)
 
 	port := "18766"
 	if p := os.Getenv("PORT"); p != "" {
 		port = p
 	}
 
-	log.Printf("🚀 Ajaib Go Proxy berjalan di http://0.0.0.0:%s", port)
-	log.Printf("🔗 Endpoint WebSocket: ws://localhost:%s/ws", port)
-	log.Printf("🔗 Endpoint Config Update: http://localhost:%s/v1/update-config", port)
+	log.Printf("🚀 Ajaib Go Proxy v2.0 berjalan di http://0.0.0.0:%s", port)
+	log.Printf("🔗 Endpoint WebSocket:      ws://localhost:%s/ws", port)
+	log.Printf("🔗 Endpoint Config Update:   http://localhost:%s/v1/update-config", port)
+	log.Printf("🔗 Endpoint Health Check:    http://localhost:%s/v1/health", port)
+	log.Printf("🔗 Endpoint Force Refresh:   http://localhost:%s/v1/force-refresh", port)
+	log.Println("")
+	log.Println("📋 Cara penggunaan:")
+	log.Println("   1. Login ke https://trade.ajaib.co.id di browser")
+	log.Println("   2. Aktifkan Tampermonkey script untuk push token otomatis")
+	log.Println("   3. Atau POST token manual ke /v1/update-config")
+	log.Println("   4. Cek status token di /v1/health")
 
-	// Mulai perputaran cookie otomatis dari Chrome di latar belakang
-	startAutoCookieRotation()
+	// Mulai monitoring token
+	startTokenMonitor()
 
 	if err := http.ListenAndServe("0.0.0.0:"+port, nil); err != nil {
 		log.Fatalf("🔴 Server gagal berjalan: %v", err)
-	}
-}
-
-func startAutoCookieRotation() {
-	log.Println("🔄 [AUTO-ROTATE] Mengaktifkan background worker untuk auto-rotate cookie dari Chrome (Port 9222)...")
-	ticker := time.NewTicker(30 * time.Second)
-	go func() {
-		// Jalankan sekali di awal start
-		rotateCookies()
-		for range ticker.C {
-			rotateCookies()
-		}
-	}()
-}
-
-func rotateCookies() {
-	// 1. Setup remote allocator ke debug port Chrome
-	allocCtx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), "http://localhost:9222")
-	defer cancelAlloc()
-
-	// 2. Buat context dengan timeout
-	ctx, cancelCtx := chromedp.NewContext(allocCtx)
-	defer cancelCtx()
-
-	ctx, cancelTimeout := context.WithTimeout(ctx, 3*time.Second)
-	defer cancelTimeout()
-
-	// 3. Ambil cookie
-	var cookies []*network.Cookie
-	err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		var err error
-		cookies, err = network.GetCookies().WithURLs([]string{
-			"https://trade.ajaib.co.id",
-			"https://ht2.ajaib.co.id",
-		}).Do(ctx)
-		return err
-	}))
-
-	if err != nil {
-		// Log warning secara silent agar tidak mengotori log jika Chrome tidak aktif debug
-		return
-	}
-
-	// 4. Proses cookies
-	var cookieStrings []string
-	var hasAccessToken bool
-	for _, c := range cookies {
-		cookieStrings = append(cookieStrings, fmt.Sprintf("%s=%s", c.Name, c.Value))
-		if c.Name == "trade_access_token" {
-			hasAccessToken = true
-		}
-	}
-
-	if !hasAccessToken {
-		return
-	}
-
-	newCookieHeader := strings.Join(cookieStrings, "; ")
-
-	// 5. Muat config saat ini
-	cfg := getCachedConfig()
-	if cfg == nil {
-		var err error
-		cfg, err = loadConfig()
-		if err != nil {
-			return
-		}
-	}
-
-	// 6. Jika cookie berubah, simpan dan reload!
-	oldAccessToken := getCookieValue(cfg.Cookies, "trade_access_token")
-	newAccessToken := getCookieValue(newCookieHeader, "trade_access_token")
-
-	if oldAccessToken != newAccessToken && newAccessToken != "" {
-		log.Println("🔄 [AUTO-ROTATE] Mendeteksi token baru dari Chrome! Memperbarui config...")
-		cfg.Cookies = newCookieHeader
-
-		if err := saveConfig(cfg); err != nil {
-			log.Printf("🔴 [AUTO-ROTATE] Gagal menyimpan update config: %v", err)
-		} else {
-			log.Println("🟢 [AUTO-ROTATE] Config berhasil diperbarui secara otomatis dari Chrome!")
-		}
 	}
 }
