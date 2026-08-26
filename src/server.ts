@@ -1,7 +1,9 @@
 import http from 'node:http';
-import { getConfig, saveConfig } from './utils/config.js';
-import { validateSignature, validateApiKey } from './utils/auth.js';
-import { handleKimiChatCompletion } from './providers/kimi/index.js';
+import { getConfig, saveConfig } from './utils/config.ts';
+import { validateSignature, validateApiKey } from './utils/auth.ts';
+import { handleKimiChatCompletion } from './providers/kimi/index.ts';
+import { handleDeepSeekChatCompletion } from './providers/deepseek/index.ts';
+import { handleGrokChatCompletion } from './providers/grok/index.ts';
 
 const server = http.createServer(async (req, res) => {
     // CORS Headers untuk API
@@ -44,7 +46,9 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ 
             status: "online", 
             engine: process.env.ENGINE || 'rakitan',
-            has_token: !!config?.access_token 
+            has_kimi_token: !!config?.access_token,
+            has_deepseek_token: !!config?.deepseek_token,
+            has_grok_cookie: !!config?.grok_cookie
         }));
     }
 
@@ -64,11 +68,19 @@ const server = http.createServer(async (req, res) => {
         req.on('end', async () => {
             try {
                 const userReq = JSON.parse(body);
-                
-                // Di masa depan, kita bisa tambahkan routing provider di sini
-                // Contoh: if (userReq.model.includes('qwen')) return handleQwen(req, res, userReq);
+                const model = (userReq.model || '').toLowerCase();
                 console.log(`📥 [REQUEST] ${userReq.model} - ${userReq.user || 'anon'}`);
-                // Saat ini semua dilempar ke Kimi
+
+                // ROUTING PROVIDER
+                if (model.includes('deepseek') || model.includes('r1') || model.startsWith('ds-')) {
+                    return handleDeepSeekChatCompletion(req, res, userReq);
+                }
+
+                if (model.includes('grok') || model.startsWith('xai')) {
+                    return handleGrokChatCompletion(req, res, userReq);
+                }
+
+                // Default: Kimi Provider
                 return handleKimiChatCompletion(req, res, userReq);
             } catch (e) {
                 res.statusCode = 400;

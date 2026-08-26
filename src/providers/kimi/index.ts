@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
 import zlib from 'node:zlib';
-import * as rakitan from '../../engines/engine_rakitan.js';
-import * as cloudflare from '../../engines/engine_cloudflare.js';
-import { getConfig } from '../../utils/config.js';
-import * as redis from '../../utils/redis.js';
-import { buildContextPrompt, extractFacts } from '../../utils/context.js';
+import * as rakitan from '../../engines/engine_rakitan.ts';
+import * as cloudflare from '../../engines/engine_cloudflare.ts';
+import { getConfig } from '../../utils/config.ts';
+import * as redis from '../../utils/redis.ts';
+import { buildContextPrompt, extractFacts } from '../../utils/context.ts';
 
 const SELECTED_ENGINE = process.env.ENGINE === 'cloudflare' ? cloudflare : rakitan;
 
@@ -18,7 +18,7 @@ async function createKimiChat(accessToken: string): Promise<string | null> {
     const cookies = await redis.getCookies();
     
     return new Promise((resolve) => {
-        const req = https.request('https://www.kimi.com/api/chat', {
+        const req = https.request('https://www.kimi.ai/api/chat', {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${accessToken}`,
@@ -36,8 +36,8 @@ async function createKimiChat(accessToken: string): Promise<string | null> {
                 'X-Msh-Version': profile.version,
                 'R-Timezone': 'Asia/Jakarta',
                 'Priority': 'u=1, i',
-                'Origin': 'https://www.kimi.com',
-                'Referer': 'https://www.kimi.com/',
+                'Origin': 'https://www.kimi.ai',
+                'Referer': 'https://www.kimi.ai/',
                 'Sec-Fetch-Dest': 'empty',
                 'Sec-Fetch-Mode': 'cors',
                 'Sec-Fetch-Site': 'same-origin'
@@ -137,7 +137,8 @@ async function performKimiInference(req: any, res: any, userReq: any, userId: st
         const needsRotation = !session || reqCount > 15 || isExpired;
 
         if (needsRotation) {
-            const newId = await createKimiChat(config.access_token);
+            let newId = await createKimiChat(config.access_token);
+            if (!newId && config.chat_id) newId = config.chat_id;
             if (!newId) throw new Error("Bootstrap failed");
             session = { chatId: newId, lastUsedAt: now };
             await redis.setSession(userId, session);
@@ -159,20 +160,20 @@ async function performKimiInference(req: any, res: any, userReq: any, userId: st
         
         const kimiPayload = envelope(JSON.stringify({
             chat_id: session.chatId,
-            scenario: userReq.model?.includes('pro') ? "SCENARIO_K2_PRO" : "SCENARIO_K2D5",
+            scenario: userReq.model?.includes('pro') ? "SCENARIO_K2_PRO" : "SCENARIO_CHAT",
             tools: [],
             message: {
                 parent_id: "", 
                 role: "user",
                 blocks: [{ message_id: "", text: { content: finalPrompt } }],
-                scenario: "SCENARIO_K2D5"
+                scenario: userReq.model?.includes('pro') ? "SCENARIO_K2_PRO" : "SCENARIO_CHAT"
             },
             options: { thinking: !!userReq.model?.includes('thinking') }
         }));
 
         return new Promise((resolve) => {
             const kimiReq = SELECTED_ENGINE.getKimiRequest({
-                url: 'https://www.kimi.com/apiv2/kimi.gateway.chat.v1.ChatService/Chat',
+                url: 'https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/Chat',
                 headers: {
                     'Accept': '*/*',
                     'Accept-Encoding': 'gzip, deflate, br, zstd',
@@ -181,10 +182,10 @@ async function performKimiInference(req: any, res: any, userReq: any, userId: st
                     'Connect-Protocol-Version': '1',
                     'Content-Type': 'application/connect+json',
                     'Cookie': cookies,
-                    'Origin': 'https://www.kimi.com',
+                    'Origin': 'https://www.kimi.ai',
                     'Priority': 'u=1, i',
                     'R-Timezone': 'Asia/Jakarta',
-                    'Referer': `https://www.kimi.com/chat/${session.chatId}?chat_enter_method=history`,
+                    'Referer': `https://www.kimi.ai/chat/${session.chatId}?chat_enter_method=history`,
                     'Sec-Ch-Ua': profile.ch_ua,
                     'Sec-Ch-Ua-Mobile': profile.ch_mobile,
                     'Sec-Ch-Ua-Platform': profile.ch_platform,
@@ -205,6 +206,7 @@ async function performKimiInference(req: any, res: any, userReq: any, userId: st
                     const encoding = (kimiRes.headers['content-encoding'] || '').toLowerCase();
                     
                     if (kimiRes.statusCode !== 200) {
+                        console.error("🔴 [KIMI] Upstream HTTP Error Status:", kimiRes.statusCode);
                         redis.reportFailure('kimi');
                         redis.safeReleaseLock(userId);
                         if (attempt < 1) return resolve('RETRY');

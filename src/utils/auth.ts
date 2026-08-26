@@ -9,7 +9,8 @@ export function validateSignature(req: any) {
 }
 
 export function validateApiKey(req: any) {
-    const expectedApiKey = process.env.API_KEY || 'sk-kimi-default';
+    const expectedApiKey = process.env.API_KEY;
     const authHeader = req.headers.authorization;
+    if (!expectedApiKey) return true; // Local mode: allow all
     return authHeader && authHeader === `Bearer ${expectedApiKey}`;
 }

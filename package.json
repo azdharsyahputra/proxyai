@@ -4,11 +4,13 @@
   "description": "Standalone Kimi Mobile API Proxy & Chat",
   "type": "module",
   "scripts": {
-    "chat": "bun run src/chat.ts",
-    "serve": "bun run src/server.ts",
-    "login": "bun run src/login.ts",
-    "debug": "bun run src/chat.ts",
-    "push": "bun run src/push.ts"
+    "chat": "node chat.ts",
+    "chat-deepseek": "node chat-deepseek.ts",
+    "chat-grok": "node chat-grok.ts",
+    "serve": "node src/server.ts",
+    "login": "node src/login.ts",
+    "debug": "node chat.ts",
+    "push": "node src/push.ts"
   },
   "dependencies": {
     "@dqbd/tiktoken": "^1.0.22",

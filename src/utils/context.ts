@@ -1,4 +1,4 @@
-import { countTokens } from './tokenizer.js';
+import { countTokens } from './tokenizer.ts';
 
 interface Message {
     role: string;

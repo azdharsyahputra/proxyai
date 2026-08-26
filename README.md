@@ -1,136 +1,230 @@
-# 🏰 Kimi Proxy: Fortress Architecture (OpenAI-Compatible)
+# 🚀 ProxyAI: Multi-Provider Stealth AI Gateway (OpenAI-Compatible)
 
-Kimi Proxy adalah **AI Gateway** berkekuatan tinggi yang dirancang untuk menjembatani **Kimi AI (Moonshot)** dengan ekosistem aplikasi OpenAI secara **stateless namun cerdas**. Menggunakan **Arsitektur Fortress**, proxy ini dirancang untuk ketahanan maksimal terhadap deteksi bot melalui peniruan perilaku browser asli secara 1:1.
+**ProxyAI** adalah AI Gateway berkecepatan tinggi yang mengubah akun web/sesi browser dari **Grok (xAI)**, **DeepSeek (V3 & R1)**, dan **Kimi AI (Moonshot)** menjadi API standar **OpenAI (`/v1/chat/completions`)**.
 
----
-
-## ✨ Fitur Unggulan (Fortress Edition)
-
-- **🏰 Fortress Stealth Engine**: Peniruan identitas browser Chrome Android (Nexus 5) secara presisi, termasuk header `sec-ch-ua`, `x-msh-*`, dan `x-traffic-id`.
-- **🆔 Robust Identity Mapping**: Menggunakan format ID numerik dan *trace-style IDs* yang 1:1 identik dengan hasil *sniff* protokol asli Kimi (bukan UUID standar yang mudah dideteksi).
-- **🔒 Idempotent Redis Locking**: Mekanisme penguncian terdistribusi berbasis Redis untuk mencegah tabrakan sesi dan memastikan satu pengguna hanya memiliki satu jalur aktif ke hulu.
-- **🧠 Importance Memory (Facts Extraction)**: Proxy secara otomatis mengekstrak fakta penting dari percakapan dan menyimpannya di Redis untuk memperkuat memori konteks Kimi antar sesi.
-- **🌪️ Stealth Decompression**: Mendukung `Accept-Encoding: gzip, deflate, br, zstd` secara transparan, memungkinkan proxy menggunakan header kompresi yang paling umum digunakan browser asli.
-- **🔄 Session Rotation & TTL**: Manajemen siklus hidup sesi otomatis yang melakukan rotasi identitas setiap 15 request atau 10 menit tidak aktif untuk menghindari *profiling* bot.
+Dirancang menggunakan **Arsitektur Stealth & Anti-Ban**, proxy ini meniru sidik jari browser asli 1:1, memecahkan *Proof-of-Work (PoW)* dan kalkulasi *Statsig Signature* secara native di TypeScript tanpa butuh browser berat seperti Puppeteer.
 
 ---
 
-## 🏗️ Arsitektur Sistem
+## 🌟 Tabel Model & Provider
 
-```mermaid
-graph TD
-    User((Client App)) -->|OpenAI Format| Proxy[Kimi Proxy Service]
-    Proxy <-->|Lock & Memory| Redis[(Redis Store)]
-    Proxy <-->|Identity Check| Profile[Browser Profile]
-    Proxy -->|SOCKS5| WARP[Cloudflare WARP Shield]
-    WARP -->|1:1 Stealth Headers| Kimi[Kimi AI Upstream]
-    
-    subgraph "Fortress Layer"
-    Redis
-    Profile
-    Proxy
-    end
+| Provider | Nama Model di Request | Fitur & Keunggulan | Status |
+| :--- | :--- | :--- | :---: |
+| **Grok (xAI)** | `grok`, `grok-fast` | Super cepat, natural, web search, real-time thinking | ✅ Aktif |
+| **DeepSeek** | `deepseek-chat` | DeepSeek-V3, cepat dan hemat token | ✅ Aktif |
+| **DeepSeek** | `deepseek-reasoner`, `deepseek-r1` | DeepSeek-R1 full Chain-of-Thought reasoning streaming | ✅ Aktif |
+| **Kimi AI** | `kimi` | Moonshot K2.6, penalaran teks & dokumen panjang | ✅ Aktif |
+
+---
+
+## 🛡️ Arsitektur Stealth & Anti-Ban
+
+1. **Native Anti-Bot Solvers**:
+   - **Grok**: Generator `x-statsig-id` berbasis SHA-256 SVG-fingerprint calculation langsung di memori.
+   - **DeepSeek**: Solver `DeepSeekHashV1` (Keccak-23 custom PoW) otomatis sebelum setiap inferensi.
+   - **Kimi**: Arsitektur Fortress dengan generator ID & session fingerprint 1:1.
+2. **100% Matching Browser Headers**: Peniruan *Client Hints* (`sec-ch-ua`, `sec-fetch-*`, `priority`, `accept-encoding: gzip, deflate, br, zstd`).
+3. **Telemetry & Sentry Emulation**: Otomatis menghasilkan `sentry-trace`, `baggage`, dan W3C `traceparent` acak di setiap request.
+4. **Auto Cookie Preservation**: Otomatis menyerap dan memperbarui token Cloudflare (`__cf_bm`, `cf_clearance`) dan AWS WAF saat server upstream merotasinya.
+5. **In-Memory + Redis Fallback**: Dapat berjalan lancar tanpa Redis (menggunakan cache internal) atau dengan Redis terdistribusi.
+
+---
+
+## ⚡ Quick Start & Instalasi
+
+### 1. Prasyarat
+- **Node.js**: v20+ atau v24+ (disarankan Node.js v24 yang mendukung eksekusi `.ts` native).
+- **NPM** atau **Bun**.
+
+### 2. Clone & Install Dependency
+```bash
+git clone <repo-url> proxyai
+cd proxyai
+npm install
 ```
 
-### Request Flow (Sequence)
-1. **User Request**: Client mengirim pesan dalam format OpenAI.
-2. **Idempotent Lock**: Proxy mengunci ID user di Redis untuk mencegah request paralel.
-3. **Identity Hydration**: Proxy mengambil profil browser tetap (UA, DeviceID, TrafficID) dari Redis.
-4. **Context Injection**: Proxy menggabungkan pesan baru dengan *Importance Memory* yang tersimpan.
-5. **Upstream Inference**: Request dikirim ke Kimi melalui WARP dengan header siluman 1:1.
-6. **Streaming Parser**: Respon *framed binary* Kimi didekompresi dan dikonversi kembali ke format OpenAI SSE secara real-time.
-7. **Unlock**: Kunci dilepaskan di Redis setelah stream benar-benar selesai.
-
----
-
-## 🚀 Instalasi Cepat
-
-### 1. Konfigurasi Environment
-```bash
-cp .env.example .env
-# Edit .env dan masukkan API_KEY (untuk auth proxy) & akses token Kimi
+### 3. Konfigurasi `config.json`
+Salin template konfigurasi dan isi kredensial akun Anda:
+```json
+{
+  "access_token": "<TOKEN_KIMI_JIKA_ADA>",
+  "deepseek_token": "Bearer <TOKEN_DEEPSEEK>",
+  "deepseek_cookie": "<COOKIE_DEEPSEEK>",
+  "deepseek_session_id": "<SESSION_ID_DEEPSEEK>",
+  "grok_cookie": "<COOKIE_LENGKAP_GROK>",
+  "grok_statsig_seed": "<SEED_GROK>",
+  "grok_statsig_hex": "<HEX_GROK>"
+}
 ```
 
-### 2. Jalankan dengan Docker Compose
+---
+
+## 📖 Tutorial Setup Akun per Provider
+
+### 1. Setup Grok (xAI)
+
+#### A. Mengambil Cookie Grok:
+1. Buka [grok.com](https://grok.com) dan pastikan Anda sudah login.
+2. Buka DevTools (`F12` $\rightarrow$ tab **Network**).
+3. Kirim 1 pesan atau refresh halaman, klik salah satu request ke `grok.com`.
+4. Copy isi header **`Cookie`** dan masukkan ke `"grok_cookie"` di `config.json`.
+
+#### B. Mengambil Pasangan `SEED` & `HEX` (Statsig):
+Grok memvalidasi tanda tangan anti-bot dengan kunci SVG fingerprint. Untuk mengambilnya:
+1. Buka tab **Console** di DevTools [grok.com](https://grok.com).
+2. Paste script 1 baris berikut lalu tekan **Enter**:
+   ```javascript
+   (function(){var o=crypto.subtle.digest.bind(crypto.subtle);crypto.subtle.digest=function(a,d){try{var s=new TextDecoder().decode(new Uint8Array(d.buffer||d)),i=s.indexOf("obfiowerehiring");if(i>=0){var m=document.querySelector('meta[name*="verification"]'),seed=m?m.content:"",hex=s.substring(i+15);prompt("Copy SEED & HEX:","SEED="+seed+"\nHEX="+hex);}}catch(e){}return o(a,d);};console.log("✅ Hook aktif! Kirim 1 pesan sekarang.");})();
+   ```
+3. Kirim 1 chat apa saja di Grok.
+4. Popup akan muncul menampilkan nilai **SEED** dan **HEX**.
+5. Masukkan ke `"grok_statsig_seed"` dan `"grok_statsig_hex"` di `config.json`.
+
+---
+
+### 2. Setup DeepSeek (V3 / R1)
+
+1. Buka [chat.deepseek.com](https://chat.deepseek.com) dan login.
+2. Buka DevTools (`F12` $\rightarrow$ tab **Network**).
+3. Kirim 1 pesan di chat DeepSeek.
+4. Cari request bernama `completion` atau `create_pow_challenge`.
+5. Ambil data berikut:
+   - **`authorization`** (contoh: `Bearer vGpoSym...`) $\rightarrow$ masukkan ke `"deepseek_token"`
+   - **`cookie`** (berisi `aws-waf-token=...; ds_session_id=...`) $\rightarrow$ masukkan ke `"deepseek_cookie"`
+   - Ambil ID sesi dari URL `chat.deepseek.com/a/chat/s/<session-id>` $\rightarrow$ masukkan ke `"deepseek_session_id"`.
+
+> *Catatan: Tantangan Proof-of-Work (PoW) diselesaikan otomatis secara real-time oleh `src/providers/deepseek/pow.ts` tanpa perlu konfigurasi tambahan.*
+
+---
+
+### 3. Setup Kimi AI (Moonshot)
+
+1. Jalankan Chrome dengan port debugging terbuka:
+   ```bash
+   google-chrome --remote-debugging-port=9222
+   ```
+2. Login di [kimi.ai](https://www.kimi.ai) dan kirim satu pesan.
+3. Jalankan command otomatis:
+   ```bash
+   npm run login
+   ```
+   Token akan otomatis tersimpan ke `config.json`.
+
+---
+
+## 💻 Cara Menjalankan
+
+### A. Menjalankan Gateway Server (Port 18766)
 ```bash
-docker compose up -d --build
+npm run serve
 ```
-Sistem akan otomatis menjalankan:
-*   **Kimi Proxy**: Otak utama (Port 18766).
-*   **Redis**: Penyimpanan identitas, memori, dan lock.
-*   **WARP Shield**: Tameng IP Cloudflare untuk menghindari blokir regional.
-
----
-
-## 🛠️ Commands Reference
-
-Gunakan perintah berikut (via `npm` atau `bun`) untuk mengoperasikan proxy:
-
-| Perintah | Deskripsi | Lokasi |
-| :--- | :--- | :--- |
-| `npm run serve` | Menjalankan server proxy utama (Port 18766). | Server |
-| `npm run login` | Menangkap token/session dari Chrome (Port 9222). | PC Lokal |
-| `npm run push` | Mengirim `config.json` lokal ke server via HTTP. | PC Lokal |
-| `npm run chat` | CLI interface untuk chatting langsung dengan Kimi. | Mana saja |
-
-### 🔑 Workflow Sync Token (Local to VPS)
-Jika token di server expired, Anda tidak perlu login manual di VPS. Cukup lakukan ini:
-1. Jalankan Chrome dengan remote debugging di PC Lokal: `google-chrome --remote-debugging-port=9222`
-2. Login di `kimi.ai` dan kirim satu pesan.
-3. Jalankan `npm run login` di PC Lokal untuk mengambil token baru.
-4. Kirim ke server dengan: `VPS_URL=http://vps-anda:18766 API_KEY=rahasia npm run push`
-
----
-
-## 📡 API Reference
-
-Proxy ini mengemulasi endpoint OpenAI `/v1/chat/completions`.
-
-### Header Wajib
-*   `Authorization`: `Bearer <API_KEY_DARI_ENV>`
-
-### Contoh Request (CURL)
+Server akan aktif di `http://localhost:18766`. Cek status gateway dengan:
 ```bash
-curl http://localhost:18766/v1/chat/completions \
+curl http://localhost:18766/status
+```
+
+### B. Chat Interaktif via Terminal (CLI)
+
+Gunakan CLI interaktif untuk chatting langsung dengan model pilihan Anda:
+
+- **Grok (xAI)**:
+  ```bash
+  npm run chat-grok
+  ```
+- **DeepSeek (V3 / R1)**:
+  ```bash
+  npm run chat-deepseek
+  ```
+- **Kimi AI**:
+  ```bash
+  npm run chat
+  ```
+
+---
+
+## 🔌 Integrasi ke Aplikasi Eksternal
+
+Proxy ini kompatibel 100% dengan spesifikasi OpenAI API. Anda dapat menghubungkannya ke berbagai AI Client:
+
+### 1. Cursor / Cline / Roo-Code / Continue
+- **Base URL**: `http://localhost:18766/v1`
+- **API Key**: Bebas (misal: `sk-local`)
+- **Model ID**:
+  - `grok` atau `grok-fast`
+  - `deepseek-chat`
+  - `deepseek-reasoner`
+  - `kimi`
+
+---
+
+### 2. NextChat / LibreChat / OpenWebUI
+- **Endpoint URL**: `http://localhost:18766`
+- **API Key**: `sk-local`
+- **Custom Models**: `grok,deepseek-chat,deepseek-reasoner,kimi`
+
+---
+
+### 3. Contoh Request cURL (Streaming)
+
+#### Request ke Grok:
+```bash
+curl -N http://localhost:18766/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer my-secret-key" \
+  -H "Authorization: Bearer sk-local" \
   -d '{
-    "model": "kimi-k2.6-instant",
-    "messages": [{"role": "user", "content": "Halo Kimi!"}],
-    "stream": true,
-    "user": "unique-user-id-123"
+    "model": "grok",
+    "messages": [
+      {"role": "user", "content": "Halo Grok! Siapa penciptamu?"}
+    ],
+    "stream": true
   }'
 ```
-> **Catatan**: Parameter `"user"` sangat disarankan untuk dikirim agar fitur *Importance Memory* dan *Locking* bekerja maksimal per individu pengguna.
 
-### 2. Status Check
-**Endpoint**: `/status` (GET)
-Mengecek apakah proxy online dan apakah token tersedia.
-
-### 3. Remote Config Update
-**Endpoint**: `/v1/update-config` (POST)
-Digunakan secara internal oleh `npm run push` untuk memperbarui token dari jarak jauh.
-
-- **Authentication**: `x-signature` (SHA256 dari kredensial Anda)
-- **Body**: JSON berisi konten `config.json` yang baru.
-
----
-
-## 🛠️ Manajemen Sesi (Sync Token)
-
-Jika token Kimi di server kadaluarsa:
-1.  Buka Chrome dengan debugging: `google-chrome --remote-debugging-port=9222`
-2.  Login di `kimi.ai` dan kirim satu pesan.
-3.  Jalankan `npm run login` di lokal untuk mengekstrak token baru.
-4.  Kirim ke server: `VPS_URL=http://your-server:18766 API_KEY=secret npm run push`
+#### Request ke DeepSeek R1 (Thinking Stream):
+```bash
+curl -N http://localhost:18766/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-local" \
+  -d '{
+    "model": "deepseek-reasoner",
+    "messages": [
+      {"role": "user", "content": "Berapa huruf r dalam kata strawberry? Jelaskan logikanya."}
+    ],
+    "stream": true
+  }'
+```
 
 ---
 
-## 📂 Struktur Folder
-- `src/providers/kimi/`: Inti dari pemrosesan protokol V1 (Bootstrap) dan V2 (Inference).
-- `src/utils/redis.ts`: Manajemen state, lock idempoten, dan persistensi identitas.
-- `src/utils/context.ts`: Logika ekstraksi fakta dan pembangunan konteks memori.
-- `src/engines/`: Manajemen transport (Direct / Cloudflare WARP).
+## 📁 Struktur Kode
+
+```
+proxyai/
+├── src/
+│   ├── providers/
+│   │   ├── grok/             # Provider Grok (Statsig signer & stream parser)
+│   │   │   ├── index.ts
+│   │   │   └── statsig.ts
+│   │   ├── deepseek/         # Provider DeepSeek (Keccak-23 PoW & completion)
+│   │   │   ├── index.ts
+│   │   │   └── pow.ts
+│   │   └── kimi/             # Provider Kimi (Fortress protocol handler)
+│   │       ├── index.ts
+│   │       └── ...
+│   ├── utils/
+│   │   ├── auth.ts           # Validasi Signature & API Key
+│   │   ├── config.ts         # Reader / Writer config.json
+│   │   └── redis.ts          # In-Memory cache + Redis fallback
+│   ├── server.ts             # Gateway HTTP Server & Multi-Model Router
+│   ├── chat-grok.ts          # CLI Terminal untuk Grok
+│   ├── chat-deepseek.ts      # CLI Terminal untuk DeepSeek
+│   └── login.ts              # Script penangkap token otomatis
+├── config.json               # File penyimpanan token & cookie aktif
+├── package.json
+└── README.md
+```
 
 ---
-_Built for Maximum Stealth & Resilience. Powered by Fortress Architecture._
+
+## ⚖️ Lisensi & Disclaimer
+Proyek ini dibuat untuk keperluan edukasi, riset interoperabilitas API, dan penggunaan personal. Pastikan Anda mematuhi ketentuan layanan (*Terms of Service*) dari masing-masing penyedia layanan.

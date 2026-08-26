@@ -1,71 +1,151 @@
 import Redis from 'ioredis';
 import crypto from 'node:crypto';
 
-const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(REDIS_URL, {
-    maxRetriesPerRequest: 3,
-    retryStrategy: (times) => Math.min(times * 50, 2000)
-});
+// In-Memory Fallback Store
+const memoryStore = new Map<string, { value: string; expireAt?: number }>();
 
-redis.on('error', (err) => console.error('🔴 [REDIS] Error:', err));
-redis.on('connect', () => console.log('🟢 [REDIS] Connected to Redis'));
+function memGet(key: string): string | null {
+    const item = memoryStore.get(key);
+    if (!item) return null;
+    if (item.expireAt && Date.now() > item.expireAt) {
+        memoryStore.delete(key);
+        return null;
+    }
+    return item.value;
+}
 
-export default redis;
+function memSet(key: string, value: string, ttlSec?: number) {
+    const expireAt = ttlSec ? Date.now() + ttlSec * 1000 : undefined;
+    memoryStore.set(key, { value, expireAt });
+}
+
+function memDel(key: string) {
+    memoryStore.delete(key);
+}
+
+let redisClient: Redis | null = null;
+let isRedisAvailable = false;
+
+if (process.env.REDIS_URL) {
+    try {
+        redisClient = new Redis(process.env.REDIS_URL, {
+            maxRetriesPerRequest: 1,
+            enableOfflineQueue: false,
+            retryStrategy: () => null // don't retry if dead
+        });
+        redisClient.on('connect', () => {
+            isRedisAvailable = true;
+            console.log('🟢 [REDIS] Connected to Redis');
+        });
+        redisClient.on('error', () => {
+            isRedisAvailable = false;
+        });
+    } catch {
+        redisClient = null;
+    }
+}
+
+export default redisClient;
 
 /**
- * 🔒 Pure Redis Idempotent Lock
+ * 🔒 Pure Idempotent Lock
  */
 export async function acquireLock(userId: string, ttlMs: number = 15000): Promise<boolean> {
     const key = `lock:${userId}`;
-    const result = await redis.set(key, '1', 'PX', ttlMs, 'NX');
-    return result === 'OK';
+    if (isRedisAvailable && redisClient) {
+        try {
+            const res = await redisClient.set(key, '1', 'PX', ttlMs, 'NX');
+            return res === 'OK';
+        } catch {
+            isRedisAvailable = false;
+        }
+    }
+    if (memGet(key)) return false;
+    memSet(key, '1', Math.ceil(ttlMs / 1000));
+    return true;
 }
 
 export async function safeReleaseLock(userId: string): Promise<void> {
     const key = `lock:${userId}`;
-    await redis.del(key); // Redis DEL is inherently idempotent and safe across restarts
+    if (isRedisAvailable && redisClient) {
+        try { await redisClient.del(key); } catch {}
+    }
+    memDel(key);
 }
 
 /**
  * 🔄 Session Store
  */
 export async function getSession(userId: string) {
-    const data = await redis.get(`session:${userId}`);
-    return data ? JSON.parse(data) : null;
+    const key = `session:${userId}`;
+    if (isRedisAvailable && redisClient) {
+        try {
+            const data = await redisClient.get(key);
+            return data ? JSON.parse(data) : null;
+        } catch { isRedisAvailable = false; }
+    }
+    const memData = memGet(key);
+    return memData ? JSON.parse(memData) : null;
 }
 
 export async function setSession(userId: string, data: any, ttlSec: number = 600) {
-    await redis.set(`session:${userId}`, JSON.stringify(data), 'EX', ttlSec);
+    const key = `session:${userId}`;
+    const str = JSON.stringify(data);
+    if (isRedisAvailable && redisClient) {
+        try {
+            await redisClient.set(key, str, 'EX', ttlSec);
+            return;
+        } catch { isRedisAvailable = false; }
+    }
+    memSet(key, str, ttlSec);
 }
 
 export async function incrementRequestCount(userId: string): Promise<number> {
     const key = `count:${userId}`;
-    const count = await redis.incr(key);
-    if (count === 1) await redis.expire(key, 600);
-    return count;
+    if (isRedisAvailable && redisClient) {
+        try {
+            const count = await redisClient.incr(key);
+            if (count === 1) await redisClient.expire(key, 600);
+            return count;
+        } catch { isRedisAvailable = false; }
+    }
+    const current = parseInt(memGet(key) || '0', 10) + 1;
+    memSet(key, current.toString(), 600);
+    return current;
 }
 
 export async function resetSessionCount(userId: string): Promise<void> {
-    await redis.del(`count:${userId}`);
+    const key = `count:${userId}`;
+    if (isRedisAvailable && redisClient) {
+        try { await redisClient.del(key); } catch {}
+    }
+    memDel(key);
 }
 
 /**
  * ⚡ Circuit Breaker
  */
 export async function isCircuitOpen(provider: string): Promise<boolean> {
-    const status = await redis.get(`cb:${provider}:open`);
-    return status === 'true';
+    const key = `cb:${provider}:open`;
+    if (isRedisAvailable && redisClient) {
+        try {
+            const status = await redisClient.get(key);
+            return status === 'true';
+        } catch { isRedisAvailable = false; }
+    }
+    return memGet(key) === 'true';
 }
 
 export async function reportFailure(provider: string, threshold: number = 5, cooldownSec: number = 60) {
     const failKey = `cb:${provider}:fails`;
-    const fails = await redis.incr(failKey);
-    if (fails === 1) await redis.expire(failKey, 60);
+    const openKey = `cb:${provider}:open`;
+    const fails = parseInt(memGet(failKey) || '0', 10) + 1;
+    memSet(failKey, fails.toString(), 60);
 
     if (fails >= threshold) {
         console.error(`⚠️ [CIRCUIT] Opening circuit for ${provider} due to ${fails} failures.`);
-        await redis.set(`cb:${provider}:open`, 'true', 'EX', cooldownSec);
-        await redis.del(failKey);
+        memSet(openKey, 'true', cooldownSec);
+        memDel(failKey);
     }
 }
 
@@ -73,14 +153,29 @@ export async function reportFailure(provider: string, threshold: number = 5, coo
  * 🧠 Importance Memory
  */
 export async function getImportanceMemory(userId: string) {
-    const data = await redis.get(`memory:${userId}`);
-    return data ? JSON.parse(data) : {};
+    const key = `memory:${userId}`;
+    if (isRedisAvailable && redisClient) {
+        try {
+            const data = await redisClient.get(key);
+            return data ? JSON.parse(data) : {};
+        } catch { isRedisAvailable = false; }
+    }
+    const memData = memGet(key);
+    return memData ? JSON.parse(memData) : {};
 }
 
 export async function updateImportanceMemory(userId: string, newFacts: any) {
+    const key = `memory:${userId}`;
     const current = await getImportanceMemory(userId);
     const updated = { ...current, ...newFacts };
-    await redis.set(`memory:${userId}`, JSON.stringify(updated), 'EX', 86400 * 7);
+    const str = JSON.stringify(updated);
+    if (isRedisAvailable && redisClient) {
+        try {
+            await redisClient.set(key, str, 'EX', 86400 * 7);
+            return;
+        } catch { isRedisAvailable = false; }
+    }
+    memSet(key, str, 86400 * 7);
 }
 
 /**
@@ -98,25 +193,32 @@ export function parseCookieString(cookieStr: string): Map<string, string> {
 }
 
 export async function getCookies(): Promise<string> {
-    return await redis.get('kimi:cookies') || '';
+    const key = 'kimi:cookies';
+    if (isRedisAvailable && redisClient) {
+        try {
+            const c = await redisClient.get(key);
+            if (c) return c;
+        } catch { isRedisAvailable = false; }
+    }
+    return memGet(key) || '';
 }
 
 export async function updateCookies(setCookieHeaders: string[] | undefined) {
     if (!setCookieHeaders) return;
-    
     const currentMap = parseCookieString(await getCookies());
-    
     setCookieHeaders.forEach(header => {
         const firstPart = header.split(';')[0].trim();
         const idx = firstPart.indexOf('=');
         if (idx > 0) currentMap.set(firstPart.slice(0, idx), firstPart.slice(idx + 1));
     });
-    
     const merged = Array.from(currentMap.entries())
         .map(([k, v]) => `${k}=${v}`)
         .join('; ');
-    
-    await redis.set('kimi:cookies', merged, 'EX', 86400 * 30);
+    const key = 'kimi:cookies';
+    if (isRedisAvailable && redisClient) {
+        try { await redisClient.set(key, merged, 'EX', 86400 * 30); } catch {}
+    }
+    memSet(key, merged, 86400 * 30);
 }
 
 /**
@@ -133,9 +235,16 @@ function generateNumericId(len: number): string {
 }
 
 export async function getBrowserProfile() {
-    const data = await redis.get('kimi:browser_profile');
-    if (data) return JSON.parse(data);
-    
+    const key = 'kimi:browser_profile';
+    if (isRedisAvailable && redisClient) {
+        try {
+            const data = await redisClient.get(key);
+            if (data) return JSON.parse(data);
+        } catch { isRedisAvailable = false; }
+    }
+    const memData = memGet(key);
+    if (memData) return JSON.parse(memData);
+
     const profile = {
         ua: 'Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36',
         ch_ua: '"Chromium";v="148", "Google Chrome";v="148", "Not/A)Brand";v="99"',
@@ -149,6 +258,6 @@ export async function getBrowserProfile() {
         mshSessionId: generateNumericId(19),
         trafficId: generateTraceId(20)
     };
-    await redis.set('kimi:browser_profile', JSON.stringify(profile));
+    memSet(key, JSON.stringify(profile));
     return profile;
 }

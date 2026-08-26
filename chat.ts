@@ -1,13 +1,9 @@
 import https from 'node:https';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const CONFIG_PATH = path.join(__dirname, 'config.json');
+const CONFIG_PATH = path.join(process.cwd(), 'config.json');
 
 async function getConfig() {
     try {
@@ -19,33 +15,31 @@ async function saveConfig(config: any) {
     await fs.writeFile(CONFIG_PATH, JSON.stringify(config, null, 2));
 }
 
-async function refreshToken(config: any): Promise<boolean> {
-    process.stdout.write("\n🔄 Memperbarui sesi...");
+async function createNewChat(accessToken: string): Promise<string | null> {
     return new Promise((resolve) => {
-        const req = https.request('https://www.kimi.com/api/user/refresh_token', {
+        const req = https.request('https://www.kimi.ai/api/chat', {
             method: 'POST',
             headers: {
-                'Authorization': `Bearer ${config.refresh_token}`,
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                'Authorization': `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Origin': 'https://www.kimi.ai',
+                'Referer': 'https://www.kimi.ai/'
             }
         }, (res) => {
-            let body = '';
-            res.on('data', d => body += d);
-            res.on('end', async () => {
+            let data = '';
+            res.on('data', d => data += d);
+            res.on('end', () => {
                 try {
-                    const data = JSON.parse(body);
-                    if (data.access_token) {
-                        config.access_token = data.access_token;
-                        await saveConfig(config);
-                        process.stdout.write(" ✅\n");
-                        resolve(true);
-                        return;
-                    }
-                } catch (e) {}
-                resolve(false);
+                    const parsed = JSON.parse(data);
+                    resolve(parsed.id || null);
+                } catch {
+                    resolve(null);
+                }
             });
         });
-        req.on('error', () => resolve(false));
+        req.on('error', () => resolve(null));
+        req.write(JSON.stringify({ name: "CLI Chat", is_pro: false }));
         req.end();
     });
 }
@@ -58,55 +52,51 @@ function envelope(jsonStr: string) {
     return Buffer.concat([header, body]);
 }
 
-async function chat(config: any, chatId: string, parentId: string, message: string, retryCount = 0): Promise<void> {
+let currentParentId = "";
+
+async function chat(config: any, chatId: string, message: string): Promise<{ success: boolean; newChatId?: string }> {
     const kimiRequest = {
         chat_id: chatId,
-        scenario: "SCENARIO_K2D5",
-        tools: [{ type: "TOOL_TYPE_SEARCH", search: {} }],
+        scenario: "SCENARIO_CHAT",
+        tools: [],
         message: {
-            parent_id: parentId,
+            parent_id: currentParentId,
             role: "user",
             blocks: [{ message_id: "", text: { content: message } }],
-            scenario: "SCENARIO_K2D5"
+            scenario: "SCENARIO_CHAT"
         },
         options: { thinking: false }
     };
 
-    const jsonStr = JSON.stringify(kimiRequest);
-    const payload = envelope(jsonStr);
+    const payload = envelope(JSON.stringify(kimiRequest));
 
     return new Promise((resolve) => {
-        const req = https.request(config.api_url, {
+        const req = https.request('https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/Chat', {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${config.access_token}`,
                 'Content-Type': 'application/connect+json',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                 'x-msh-platform': 'web',
                 'Connect-Protocol-Version': '1',
-                'Origin': 'https://www.kimi.com',
-                'Referer': 'https://www.kimi.com/'
+                'Origin': 'https://www.kimi.ai',
+                'Referer': `https://www.kimi.ai/chat/${chatId}`
             }
         }, (res) => {
-            // Safety Net: Auto refresh on 401
-            if (res.statusCode === 401 && retryCount < 1) {
-                refreshToken(config).then(ok => {
-                    if (ok) chat(config, chatId, parentId, message, 1).then(() => resolve());
-                    else { console.error("\n❌ Gagal refresh."); resolve(); }
-                });
-                return;
-            }
-
             if (res.statusCode !== 200) {
-                console.error(`\n❌ Error ${res.statusCode}`);
+                console.error(`\n❌ HTTP Error ${res.statusCode}`);
                 let body = '';
                 res.on('data', d => body += d);
-                res.on('end', () => { console.log("Detail:", body.substring(0, 200)); resolve(); });
+                res.on('end', () => {
+                    console.log("Detail:", body.substring(0, 200));
+                    resolve({ success: false });
+                });
                 return;
             }
 
             process.stdout.write('Kimi > ');
             let buffer = Buffer.alloc(0);
+            let hasError = false;
 
             res.on('data', (chunk) => {
                 buffer = Buffer.concat([buffer, chunk]);
@@ -117,8 +107,22 @@ async function chat(config: any, chatId: string, parentId: string, message: stri
                     buffer = buffer.slice(5 + len);
                     try {
                         const event = JSON.parse(frame.toString());
+                        
+                        // Tangkap ID assistant message untuk multi-turn
+                        if (event.message?.id && event.message?.role === 'assistant') {
+                            currentParentId = event.message.id;
+                        }
+
+                        // Tangkap text stream
                         if (event.op === 'append' && event.block?.text?.content) {
                             process.stdout.write(event.block.text.content);
+                        }
+
+                        // Tangkap jika terjadi exception / overload
+                        if (event.block?.exception?.error) {
+                            hasError = true;
+                            const errMsg = event.block.exception.error.localizedMessage?.message || event.block.exception.error.reason;
+                            console.log(`\n⚠️ [KIMI STATUS]: ${errMsg}`);
                         }
                     } catch (e) {}
                 }
@@ -126,47 +130,87 @@ async function chat(config: any, chatId: string, parentId: string, message: stri
 
             res.on('end', () => {
                 process.stdout.write('\n');
-                resolve();
+                resolve({ success: !hasError });
             });
         });
 
         req.on('error', (e) => {
-            console.error("\n❌ Gagal:", e.message);
-            resolve();
+            console.error("\n❌ Network Error:", e.message);
+            resolve({ success: false });
         });
+
         req.write(payload);
         req.end();
     });
 }
 
 async function main() {
-    console.log("\n--- KIMI TERMINAL (SESSION-BASED) ---");
+    console.log("\n=========================================");
+    console.log("   🏰 KIMI AI CLI TERMINAL (FORTRESS)   ");
+    console.log("=========================================");
+    
     let config = await getConfig();
     if (!config || !config.access_token) {
-        console.error("❌ Token tidak ditemukan. Jalankan 'npm run login' dulu.");
+        console.error("❌ Token tidak ditemukan di config.json.");
         process.exit(1);
     }
 
-    if (!config.chat_id || !config.parent_id) {
-        console.error("❌ chat_id/parent_id tidak ada. Jalankan 'npm run login' dan kirim satu pesan di browser.");
-        process.exit(1);
+    // Pastikan chat session ada
+    let chatId = config.chat_id;
+    if (!chatId) {
+        console.log("🔄 Membuat sesi chat baru di Kimi...");
+        chatId = await createNewChat(config.access_token);
+        if (!chatId) {
+            console.error("❌ Gagal membuat sesi chat di Kimi. Token mungkin expired.");
+            process.exit(1);
+        }
+        config.chat_id = chatId;
+        await saveConfig(config);
     }
 
-    console.log(`📋 Menyambung ke chat: ${config.chat_id}\n`);
-
-    const chatId = config.chat_id;
-    let parentId = config.parent_id;
+    console.log(`📋 Chat Session ID: ${chatId}`);
+    console.log("💬 Ketik pesan Anda di bawah (atau ketik 'new' untuk chat baru, 'exit' untuk keluar):\n");
 
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: 'Anda > ' });
     rl.prompt();
 
     rl.on('line', async (line) => {
         const text = line.trim();
-        if (text.toLowerCase() === 'exit') process.exit(0);
+        if (text.toLowerCase() === 'exit') {
+            console.log("👋 Sampai jumpa!");
+            process.exit(0);
+        }
+
+        if (text.toLowerCase() === 'new') {
+            console.log("\n🔄 Membuka sesi baru...");
+            const newId = await createNewChat(config.access_token);
+            if (newId) {
+                chatId = newId;
+                currentParentId = "";
+                config.chat_id = newId;
+                await saveConfig(config);
+                console.log(`✅ Sesi baru: ${chatId}\n`);
+            } else {
+                console.log("❌ Gagal membuat sesi baru.\n");
+            }
+            rl.prompt();
+            return;
+        }
+
         if (text !== '') {
-            await chat(config, chatId, parentId, text);
-            // Update parent_id agar pesan selanjutnya tersambung dalam thread yang sama
-            parentId = crypto.randomUUID();
+            const res = await chat(config, chatId, text);
+            // Jika sesi sebelumnya error/busy, buat sesi baru otomatis
+            if (!res.success) {
+                console.log("🔄 Mencoba beralih ke sesi chat baru...");
+                const freshId = await createNewChat(config.access_token);
+                if (freshId) {
+                    chatId = freshId;
+                    currentParentId = "";
+                    config.chat_id = freshId;
+                    await saveConfig(config);
+                    await chat(config, chatId, text);
+                }
+            }
         }
         rl.prompt();
     });
